@@ -9,6 +9,7 @@
 
   const STORAGE_KEY = 'carnet-perf-v1';
   const SCHEMA = 1;
+  const APP_VERSION = 'v11'; // affiché dans le menu — à bumper avec sw.js
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   /* ---------------- État ---------------- */
@@ -877,6 +878,19 @@
       window.addEventListener('load', () => {
         navigator.serviceWorker.register('./sw.js').catch(() => {});
       });
+      // Quand un nouveau SW prend la main (mise à jour déployée) : au démarrage on
+      // recharge direct pour servir la nouvelle version ; en pleine séance, on
+      // prévient sans interrompre.
+      const startTs = Date.now();
+      let hadController = !!navigator.serviceWorker.controller;
+      let refreshed = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!hadController) { hadController = true; return; } // prise de contrôle initiale : rien à recharger
+        if (refreshed) return;
+        refreshed = true;
+        if (Date.now() - startTs < 60000) location.reload();
+        else toast('Mise à jour prête — rouvre l\'app pour l\'appliquer');
+      });
     }
     window.addEventListener('beforeinstallprompt', (e) => {
       e.preventDefault();
@@ -912,6 +926,14 @@
       if (e.target.files && e.target.files[0]) importJSON(e.target.files[0]);
       e.target.value = '';
     });
+    // Version affichée en bas du menu (diagnostic mises à jour).
+    const menu = $('#menu');
+    if (menu && !$('.menu-version', menu)) {
+      const v = document.createElement('div');
+      v.className = 'menu-version';
+      v.textContent = `Carnet ${APP_VERSION}`;
+      menu.appendChild(v);
+    }
     initPWA();
   }
 
