@@ -1,0 +1,690 @@
+/* app.js — État (localStorage), rendu du DOM, événements, PWA.
+ * Architecture : 2 écrans (Séance / Progrès) + nav basse.
+ *  - Séance : sélecteur de séances, anneau de progression du jour,
+ *    liste accordéon des exos (steppers −/+, un seul ouvert à la fois), swipe.
+ *  - Progrès : stats d'assiduité, heatmap 21 j, records + sparklines.
+ * Dépend de PROGRAM / EXERCISES_BY_ID (data.js) et de Logic (logic.js). */
+(() => {
+  'use strict';
+
+  const STORAGE_KEY = 'carnet-perf-v1';
+  const SCHEMA = 1;
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  /* ---------------- État ---------------- */
+  const emptyState = () => ({
+    schema: SCHEMA,
+    programStart: Logic.todayISO(), // ancre de la rotation des blocs (2 mois)
+    logs: {},        // exId -> [ {date, weight?, reps?, seconds?}, ... ] trié par date
+    mobDone: {},     // exId -> [ 'YYYY-MM-DD', ... ]
+    done: [],        // [ {date, sessionId}, ... ]
+    ui: { view: 'seance', session: PROGRAM[0].id },
+  });
+
+  let state = load();
+  let openEx = null; // exo actuellement déplié (transient)
+
+  function load() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return emptyState();
+      const p = JSON.parse(raw);
+      const s = emptyState();
+      return { ...s, ...p, logs: p.logs || {}, mobDone: p.mobDone || {}, done: p.done || [], ui: { ...s.ui, ...(p.ui || {}) } };
+    } catch {
+      return emptyState();
+    }
+  }
+  function save() { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+
+  /* ---------------- Helpers données ---------------- */
+  const historyOf = (exId) => state.logs[exId] || [];
+
+  // Upsert d'un log : une seule entrée par jour (on remplace le geste du jour).
+  function putLog(exId, entry) {
+    const list = state.logs[exId] ? [...state.logs[exId]] : [];
+    const i = list.findIndex((e) => e.date === entry.date);
+    if (i >= 0) list[i] = entry; else list.push(entry);
+    list.sort((a, b) => a.date.localeCompare(b.date));
+    state.logs[exId] = list;
+    save();
+  }
+
+  function toggleMob(exId) {
+    const t = Logic.todayISO();
+    const list = state.mobDone[exId] ? [...state.mobDone[exId]] : [];
+    const i = list.indexOf(t);
+    if (i >= 0) list.splice(i, 1); else list.push(t);
+    list.sort();
+    state.mobDone[exId] = list;
+    save();
+  }
+
+  function toggleSessionDone(sessionId) {
+    const t = Logic.todayISO();
+    const i = state.done.findIndex((s) => s.sessionId === sessionId && s.date === t);
+    if (i >= 0) state.done.splice(i, 1);
+    else state.done.push({ date: t, sessionId });
+    save();
+  }
+
+  const sessionById = (id) => PROGRAM.find((s) => s.id === id) || PROGRAM[0];
+
+  /* ---------------- Blocs / rotation des variantes ---------------- */
+  const currentBlock = () => Logic.blockIndex(state.programStart);
+  const activeEx = (slot) => slot.variants[currentBlock() % slot.variants.length];
+
+  // L'exo a-t-il été loggé aujourd'hui ?
+  const loggedToday = (ex) => {
+    if (ex.type === 'mob') return (state.mobDone[ex.id] || []).includes(Logic.todayISO());
+    const h = historyOf(ex.id);
+    return h.length > 0 && h[h.length - 1].date === Logic.todayISO();
+  };
+
+  // Progression du jour sur la séance : { done, total }.
+  function sessionProgress(s) {
+    let done = 0, total = 0;
+    for (const slot of s.exercises) { total++; if (loggedToday(activeEx(slot))) done++; }
+    return { done, total };
+  }
+
+  /* ---------------- Utils DOM ---------------- */
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const html2el = (html) => { const t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.firstElementChild; };
+
+  const CAT_LABEL = { explosif: 'Explosif', compose: 'Composé', isolation: 'Isolation', coiffe: 'Coiffe (épaule)' };
+  const TREND_GLYPH = { up: '↑', down: '↓', flat: '→' };
+
+  function animateCount(el, to, from = 0) {
+    if (!el) return;
+    if (reducedMotion || from === to || document.hidden) { el.textContent = to; return; }
+    const dur = 600, t0 = performance.now();
+    let done = false;
+    const finish = () => { if (!done) { done = true; el.textContent = to; } };
+    const step = (now) => {
+      const p = Math.min(1, (now - t0) / dur);
+      el.textContent = Math.round(from + (to - from) * (1 - Math.pow(1 - p, 3)));
+      if (p < 1) requestAnimationFrame(step); else finish();
+    };
+    requestAnimationFrame(step);
+    setTimeout(finish, dur + 120);
+  }
+
+  function playEnter(scope) {
+    if (reducedMotion) return;
+    [...scope.querySelectorAll('[data-enter]')].forEach((el, i) => {
+      const d = (i * 0.04) + 's';
+      el.style.animationDelay = d;
+      el.style.setProperty('--d', d); // pour les animations des enfants (filets, sparklines)
+      el.classList.add('card-enter');
+    });
+  }
+
+  let toastTimer = null;
+  function toast(msg) {
+    let t = $('#toast');
+    if (!t) { t = document.createElement('div'); t.id = 'toast'; document.body.appendChild(t); }
+    t.textContent = msg;
+    t.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove('show'), 1600);
+  }
+
+  /* ================= ÉCRAN SÉANCE ================= */
+
+  function renderPicker() {
+    const chips = PROGRAM.map((s) => {
+      const active = s.id === state.ui.session;
+      const dot = Logic.doneThisWeek(state.done, s.id) ? '<span class="chip-dot"></span>' : '';
+      return `<button class="pick${active ? ' active' : ''}" data-action="select-session" data-session="${s.id}">
+        ${esc(s.name)}${dot}</button>`;
+    }).join('');
+    return `<nav class="picker" id="picker" data-enter>${chips}</nav>`;
+  }
+
+  // Fine ligne de progression du jour sous l'en-tête (langage "filets", pas de boîte).
+  function daylineHTML(done, total, doneWeek) {
+    const pct = total ? Math.round((done / total) * 100) : 0;
+    const full = total > 0 && done === total;
+    return `
+    <div class="dayline" aria-hidden="true"><span class="dayline-fill${full ? ' full' : ''}" style="width:${pct}%"></span></div>
+    <div class="dayline-lbl">
+      <span id="day-count"${full ? ' class="on"' : ''}>${full ? '✓ tous les exos faits' : `${done}/${total} exos aujourd'hui`}</span>
+      <span id="session-week" class="wk${doneWeek ? ' on' : ''}">${doneWeek ? '✓ cette semaine' : 'pas encore cette semaine'}</span>
+    </div>`;
+  }
+
+  function updateDayProgress() {
+    const s = sessionById(state.ui.session);
+    const { done, total } = sessionProgress(s);
+    const full = total > 0 && done === total;
+    const fill = $('.dayline-fill'), lbl = $('#day-count');
+    if (fill) {
+      fill.style.width = (total ? Math.round((done / total) * 100) : 0) + '%';
+      fill.classList.toggle('full', full);
+    }
+    if (lbl) {
+      lbl.textContent = full ? '✓ tous les exos faits' : `${done}/${total} exos aujourd'hui`;
+      lbl.classList.toggle('on', full);
+    }
+  }
+
+  function sessionDoBtn(doneToday) {
+    return doneToday
+      ? `<button class="linkbtn done" data-action="toggle-done"><span>✓ Séance validée aujourd'hui</span></button>`
+      : `<button class="linkbtn" data-action="toggle-done"><span>Valider la séance</span><span class="arrow">⟶</span></button>`;
+  }
+
+  // Champ à steppers −/+.
+  function stepField(label, field, value, step, decimal) {
+    return `
+    <div class="stepfield">
+      <span class="stepfield-lbl">${label}</span>
+      <div class="stepfield-row">
+        <button class="step-btn" data-action="step" data-step="${-step}" aria-label="moins">−</button>
+        <input data-field="${field}" inputmode="${decimal ? 'decimal' : 'numeric'}" value="${value ?? ''}" placeholder="—">
+        <button class="step-btn" data-action="step" data-step="${step}" aria-label="plus">+</button>
+      </div>
+    </div>`;
+  }
+
+  function renderExRow(ex) {
+    const done = loggedToday(ex);
+
+    // Mobilité : la ligne entière est la coche.
+    if (ex.type === 'mob') {
+      return `
+      <li class="exrow mob${done ? ' logged' : ''}" data-ex="${ex.id}" data-enter>
+        <button class="exrow-head" data-action="mark-mob" data-ex="${ex.id}">
+          <div class="exrow-main">
+            <span class="exname">${esc(ex.name)}</span>
+            <span class="extarget">${esc(ex.target)}</span>
+          </div>
+          <span class="excheck">${done ? '✓' : ''}</span>
+        </button>
+      </li>`;
+    }
+
+    const hist = historyOf(ex.id);
+    const tr = Logic.trend(ex, hist);
+    const last = Logic.lastLabel(ex, hist);
+    const sg = Logic.suggest(ex, hist);
+    const catDot = ex.cat ? `<i class="catdot cat-${ex.cat}" title="${CAT_LABEL[ex.cat]}"></i>` : '';
+
+    // Côté droit de la ligne repliée : coche du jour, ou dernière perf + tendance.
+    const side = done
+      ? `<span class="excheck">✓</span>`
+      : `<div class="exlast-mini">${last ? `<b>${esc(last)}</b>` : '<b class="muted">—</b>'}
+          ${tr ? `<span class="trend ${tr}">${TREND_GLYPH[tr]}</span>` : ''}</div>`;
+
+    // Champs selon le type (pas de steppers pour un poids inconnu : saisie libre).
+    let fields = '';
+    if (ex.type === 'charge') {
+      fields = stepField('Charge · kg', 'weight', sg.prefill.weight, ex.inc || 2.5, true)
+             + stepField(`Reps${ex.perSide ? ' · côté' : ''}`, 'reps', sg.prefill.reps, 1, false);
+    } else if (ex.type === 'reps') {
+      fields = stepField(`Reps${ex.perSide ? ' · côté' : ''}`, 'reps', sg.prefill.reps, 1, false);
+    } else if (ex.type === 'hold') {
+      fields = stepField(`Secondes${ex.perSide ? ' · côté' : ''}`, 'seconds', sg.prefill.seconds, 5, false);
+    }
+
+    const reminders = (sg.reminders || []).map((r) => `<li>${esc(r)}</li>`).join('');
+    const plan = (sg.plan && sg.plan.length)
+      ? `<div class="plan"><span class="plan-lbl">Ensuite</span>${
+          sg.plan.map((p) => `<span class="plan-step">${Logic.fmtKg(p.weight)}<em>kg</em>×${p.reps}</span>`).join('<span class="plan-arrow">→</span>')
+        }</div>` : '';
+    const oneRM = sg.oneRM != null
+      ? `<div class="onerm">1RM estimé ≈ <b>${Logic.fmtKg(sg.oneRM)} kg</b> · ne teste pas ton vrai max</div>` : '';
+    const sgLabel = sg.stalled ? 'Plateau' : (sg.resumed ? 'Reprise' : 'Suggestion');
+
+    const histRows = hist.slice(-6).reverse().map((e) => {
+      let v = '';
+      if (ex.type === 'charge') v = `${Logic.fmtKg(e.weight)} kg × ${e.reps}`;
+      else if (ex.type === 'reps') v = `${e.reps} reps`;
+      else if (ex.type === 'hold') v = `${e.seconds} s`;
+      return `<li><span>${Logic.fmtDateShort(e.date)}</span><b>${v}</b></li>`;
+    }).join('');
+
+    return `
+    <li class="exrow${done ? ' logged' : ''}" data-ex="${ex.id}" data-enter>
+      <button class="exrow-head" data-action="toggle-ex" data-ex="${ex.id}">
+        <div class="exrow-main">
+          <span class="exname">${esc(ex.name)}${catDot}</span>
+          <span class="extarget">${esc(ex.target)}</span>
+        </div>
+        <div class="exrow-side">${side}<span class="chev">›</span></div>
+      </button>
+      <div class="exrow-body"><div class="exrow-inner"><div class="exrow-pad">
+        <div class="suggest${sg.stalled ? ' stall' : ''}">
+          <span class="suggest-lbl">${sgLabel}</span>
+          <div class="suggest-main">${esc(sg.text)}</div>
+          ${reminders ? `<ul class="reminders">${reminders}</ul>` : ''}
+          ${plan}
+          ${oneRM}
+        </div>
+        <div class="steps">${fields}</div>
+        <button class="linkbtn strong" data-action="save-log" data-ex="${ex.id}"><span>Enregistrer</span><span class="arrow">⟶</span></button>
+        ${hist.length ? `<details class="hist"><summary>Historique · ${hist.length}</summary><ul class="hist-list">${histRows}</ul></details>` : ''}
+      </div></div></div>
+    </li>`;
+  }
+
+  function renderSeance() {
+    const s = sessionById(state.ui.session);
+    const { done, total } = sessionProgress(s);
+    const doneToday = Logic.doneToday(state.done, s.id);
+    const doneWeek = Logic.doneThisWeek(state.done, s.id);
+    const rotates = s.exercises.some((slot) => slot.variants.length > 1);
+    const blockTxt = rotates
+      ? ` · Bloc ${currentBlock() + 1} · rotation dans ${Logic.daysUntil(Logic.nextRotationISO(state.programStart))} j`
+      : '';
+    const rows = s.exercises.map((slot) => renderExRow(activeEx(slot))).join('');
+
+    return `
+      ${renderPicker()}
+      <header class="sess-head" data-enter>
+        <h2 class="sess-title">${esc(s.name)}</h2>
+        <div class="sess-meta">${esc(s.subtitle)}${blockTxt}</div>
+        ${daylineHTML(done, total, doneWeek)}
+      </header>
+      <div class="session-do" id="session-do" data-enter>${sessionDoBtn(doneToday)}</div>
+      <ul class="exlist" id="exlist">${rows}</ul>
+      <div class="swipe-hint" data-enter>‹ balaye pour changer de séance ›</div>`;
+  }
+
+  function rebuildExList() {
+    const s = sessionById(state.ui.session);
+    const list = $('#exlist');
+    if (list) list.innerHTML = s.exercises.map((slot) => renderExRow(activeEx(slot))).join('');
+  }
+
+  /* ================= ÉCRAN PROGRÈS ================= */
+
+  function sparkline(scores, w = 76, h = 26) {
+    if (scores.length < 2) return '<span class="spark-empty"></span>';
+    const min = Math.min(...scores), max = Math.max(...scores);
+    const span = (max - min) || 1;
+    const pad = 3;
+    const pts = scores.map((s, i) => [
+      (pad + (i / (scores.length - 1)) * (w - 2 * pad)).toFixed(1),
+      (h - pad - ((s - min) / span) * (h - 2 * pad)).toFixed(1),
+    ]);
+    const [lx, ly] = pts[pts.length - 1];
+    const atRecord = scores[scores.length - 1] >= max - 1e-9;
+    return `<svg class="spark" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true">
+      <polyline pathLength="1" points="${pts.map((p) => p.join(',')).join(' ')}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="${lx}" cy="${ly}" r="2.5" class="${atRecord ? 'dot-rec' : 'dot'}"/></svg>`;
+  }
+
+  function recordsLast30() {
+    let n = 0;
+    const cutoff = Logic.addDays(new Date(), -30);
+    for (const s of PROGRAM) for (const slot of s.exercises) for (const ex of slot.variants) {
+      if (ex.type === 'mob') continue;
+      let best = -Infinity, first = true;
+      for (const e of historyOf(ex.id)) {
+        const sc = Logic.scoreOf(ex, e);
+        if (sc == null) continue;
+        if (sc > best + 1e-9) {
+          if (!first && Logic.parseISO(e.date) >= cutoff) n++;
+          best = sc;
+        }
+        first = false;
+      }
+    }
+    return n;
+  }
+
+  function recordRow(ex, isActive) {
+    const activeDot = isActive ? '<span class="rec-active" title="au programme ce bloc"></span>' : '';
+    if (ex.type === 'mob') {
+      const dates = state.mobDone[ex.id] || [];
+      if (!dates.length) return '';
+      return `<div class="rec-row">
+        <div class="rec-info"><div class="rec-name">${esc(ex.name)}</div>
+          <div class="rec-sub">dernière ${Logic.fmtAgo(dates[dates.length - 1])}</div></div>
+        <div class="rec-val"><div class="rec-num">${dates.length}<em>×</em></div></div>
+      </div>`;
+    }
+    const hist = historyOf(ex.id);
+    if (!hist.length) return '';
+    const rec = Logic.bestRecord(ex, hist);
+    if (!rec) return '';
+    let val = '', sub = '';
+    if (ex.type === 'charge') {
+      val = `${Logic.fmtKg(rec.entry.weight)}<em>kg</em> × ${rec.entry.reps}`;
+      if (ex.cat === 'compose' || ex.cat === 'explosif') sub = `e1RM ≈ ${Logic.fmtKg(rec.score)} kg`;
+    } else if (ex.type === 'reps') {
+      val = `${rec.entry.reps}<em>reps</em>`;
+    } else if (ex.type === 'hold') {
+      val = `${rec.entry.seconds}<em>s</em>`;
+    }
+    const scores = hist.map((e) => Logic.scoreOf(ex, e)).filter((s) => s != null);
+    return `<div class="rec-row">
+      <div class="rec-info"><div class="rec-name">${esc(ex.name)}${activeDot}</div>
+        <div class="rec-sub">record ${Logic.fmtAgo(rec.date)}</div></div>
+      ${sparkline(scores)}
+      <div class="rec-val"><div class="rec-num">${val}</div>${sub ? `<div class="rec-sub">${sub}</div>` : ''}</div>
+    </div>`;
+  }
+
+  function renderProgres() {
+    const month = Logic.sessionsThisMonth(state.done);
+    const streak = Logic.weekStreak(state.done);
+    const band = Logic.activityBand(state.done, 21);
+    const n30 = recordsLast30();
+
+    const heatRows = [0, 1, 2].map((r) =>
+      `<div class="heat-row">${band.slice(r * 7, r * 7 + 7).map((d, i) =>
+        `<span class="heat-cell${d.active ? ' on' : ''}${d.isToday ? ' today' : ''}" style="animation-delay:${(r * 7 + i) * 20}ms" title="${d.date}"></span>`
+      ).join('')}</div>`
+    ).join('');
+
+    const groups = PROGRAM.map((s) => {
+      const rows = s.exercises.map((slot) => {
+        const act = activeEx(slot);
+        return slot.variants.map((v) => recordRow(v, slot.variants.length > 1 && v.id === act.id)).join('');
+      }).join('');
+      if (!rows) return '';
+      return `<section class="rec-group" data-enter>
+        <div class="rec-group-title">${esc(s.name)} · ${esc(s.subtitle)}</div>${rows}
+      </section>`;
+    }).join('');
+
+    return `
+      <header class="sess-head" data-enter>
+        <h2 class="sess-title">Progrès</h2>
+        <div class="sess-meta">Assiduité · records · long terme
+          <span class="rec-badge${n30 ? ' on' : ''}">· ${n30} record${n30 > 1 ? 's' : ''} en 30 j</span></div>
+      </header>
+      <section class="stats intro" data-enter aria-label="Assiduité">
+        <div class="stat"><span class="stat-num" id="stat-month" data-val="${month}">0</span>
+          <span class="stat-lbl">séances<br>ce mois</span></div>
+        <div class="stat"><span class="stat-num" id="stat-streak" data-val="${streak}">0</span>
+          <span class="stat-lbl">semaines<br>de série</span></div>
+      </section>
+      <section class="dots intro" data-enter>
+        <div class="heat" id="band" aria-label="21 derniers jours">${heatRows}</div>
+        <div class="heat-legend"><span>il y a 21 j</span><span>aujourd'hui</span></div>
+      </section>
+      ${groups || `<div class="rec-empty" data-enter>Aucune perf enregistrée pour l'instant.<br>Logge tes premières séances et tes records apparaîtront ici.</div>`}
+      <div class="foot-note" data-enter>Données stockées sur cet appareil · aucun compte, aucun serveur.</div>`;
+  }
+
+  function attendanceIntro() {
+    const m = $('#stat-month'), s = $('#stat-streak');
+    if (m) animateCount(m, Number(m.dataset.val), 0);
+    if (s) animateCount(s, Number(s.dataset.val), 0);
+  }
+
+  /* ================= RENDU GLOBAL & NAV ================= */
+
+  function syncNav() {
+    const v = state.ui.view;
+    $('#nav-seance').classList.toggle('active', v === 'seance');
+    $('#nav-progres').classList.toggle('active', v === 'progres');
+    $('#nav-ind').style.transform = v === 'progres' ? 'translateX(100%)' : 'translateX(0)';
+  }
+
+  function render() {
+    openEx = null;
+    const app = $('#app');
+    app.innerHTML = state.ui.view === 'progres' ? renderProgres() : renderSeance();
+    playEnter(app);
+    syncNav();
+    if (state.ui.view === 'progres') attendanceIntro();
+    const pick = $('.pick.active');
+    if (pick) pick.scrollIntoView({ inline: 'center', block: 'nearest' });
+  }
+
+  // Transition directionnelle : sortie brève du contenu, puis entrée depuis le
+  // côté opposé (dir 1 = on va "vers la droite", -1 = vers la gauche).
+  function transitionTo(dir, apply) {
+    const app = $('#app');
+    if (reducedMotion) { apply(); render(); return; }
+    app.classList.remove('view-in-right', 'view-in-left');
+    app.classList.add(dir > 0 ? 'view-out-left' : 'view-out-right');
+    setTimeout(() => {
+      apply(); render();
+      app.classList.remove('view-out-left', 'view-out-right');
+      app.classList.add(dir > 0 ? 'view-in-right' : 'view-in-left');
+      setTimeout(() => app.classList.remove('view-in-right', 'view-in-left'), 450);
+    }, 170);
+  }
+
+  function setView(v) {
+    if (state.ui.view === v) return;
+    const dir = v === 'progres' ? 1 : -1;
+    transitionTo(dir, () => { state.ui.view = v; save(); });
+    window.scrollTo({ top: 0 });
+  }
+
+  function selectSession(id) {
+    if (id === state.ui.session) return;
+    const oldIdx = PROGRAM.findIndex((s) => s.id === state.ui.session);
+    const newIdx = PROGRAM.findIndex((s) => s.id === id);
+    transitionTo(newIdx > oldIdx ? 1 : -1, () => { state.ui.session = id; save(); });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  /* ---------------- Formulaire ---------------- */
+  function readForm(exId) {
+    const ex = EXERCISES_BY_ID[exId];
+    const row = document.querySelector(`.exrow[data-ex="${exId}"]`);
+    const num = (sel) => {
+      const el = $(sel, row);
+      if (!el) return null;
+      const v = el.value.trim().replace(',', '.');
+      if (v === '') return null;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : null;
+    };
+    const entry = { date: Logic.todayISO() };
+    if (ex.type === 'charge') {
+      const w = num('[data-field=weight]'), r = num('[data-field=reps]');
+      if (w == null || r == null || w < 0 || r <= 0) { toast('Renseigne charge et reps'); return null; }
+      entry.weight = Logic.round05(w); entry.reps = Math.round(r);
+    } else if (ex.type === 'reps') {
+      const r = num('[data-field=reps]');
+      if (r == null || r <= 0) { toast('Renseigne les reps'); return null; }
+      entry.reps = Math.round(r);
+    } else if (ex.type === 'hold') {
+      const sec = num('[data-field=seconds]');
+      if (sec == null || sec <= 0) { toast('Renseigne les secondes'); return null; }
+      entry.seconds = Math.round(sec);
+    }
+    return entry;
+  }
+
+  /* ---------------- Événements ---------------- */
+  document.addEventListener('click', (e) => {
+    const t = e.target.closest('[data-action]');
+    if (!t) return;
+    const action = t.dataset.action;
+
+    if (action === 'nav') {
+      setView(t.dataset.view);
+
+    } else if (action === 'select-session') {
+      selectSession(t.dataset.session);
+
+    } else if (action === 'toggle-ex') {
+      const row = t.closest('.exrow');
+      const wasOpen = row.classList.contains('open');
+      document.querySelectorAll('.exrow.open').forEach((r) => r.classList.remove('open'));
+      if (!wasOpen) row.classList.add('open');
+      openEx = wasOpen ? null : row.dataset.ex;
+
+    } else if (action === 'step') {
+      // Stepper − / + : ajuste l'input voisin.
+      const rowEl = t.closest('.stepfield-row');
+      const input = $('input', rowEl);
+      const step = Number(t.dataset.step);
+      const cur = Number(String(input.value).trim().replace(',', '.')) || 0;
+      let next = cur + step;
+      if (next < 0) next = 0;
+      input.value = input.dataset.field === 'weight' ? Logic.round05(next) : Math.round(next);
+      // le chiffre "roule" dans le sens de l'ajustement (+ monte, − descend)
+      input.classList.remove('roll-up', 'roll-down'); void input.offsetWidth;
+      input.classList.add(step > 0 ? 'roll-up' : 'roll-down');
+
+    } else if (action === 'save-log') {
+      const exId = t.dataset.ex;
+      const entry = readForm(exId);
+      if (!entry) return;
+      putLog(exId, entry);
+      toast('Enregistré ✓');
+      openEx = null;
+      rebuildExList();
+      updateDayProgress();
+      const row = document.querySelector(`.exrow[data-ex="${exId}"]`);
+      if (row && !reducedMotion) row.classList.add('just-saved');
+
+    } else if (action === 'mark-mob') {
+      const exId = t.dataset.ex;
+      toggleMob(exId);
+      const old = document.querySelector(`.exrow[data-ex="${exId}"]`);
+      if (old) old.replaceWith(html2el(renderExRow(EXERCISES_BY_ID[exId])));
+      updateDayProgress();
+
+    } else if (action === 'toggle-done') {
+      toggleSessionDone(state.ui.session);
+      const s = sessionById(state.ui.session);
+      const doneToday = Logic.doneToday(state.done, s.id);
+      const doneWeek = Logic.doneThisWeek(state.done, s.id);
+      const doEl = $('#session-do');
+      if (doEl) doEl.innerHTML = sessionDoBtn(doneToday);
+      const wk = $('#session-week');
+      if (wk) { wk.textContent = doneWeek ? '✓ cette semaine' : 'pas encore cette semaine'; wk.classList.toggle('on', doneWeek); }
+      const pick = document.querySelector(`.pick[data-session="${s.id}"]`);
+      if (pick) {
+        let dot = pick.querySelector('.chip-dot');
+        if (doneWeek && !dot) { dot = document.createElement('span'); dot.className = 'chip-dot'; pick.appendChild(dot); }
+        else if (!doneWeek && dot) dot.remove();
+      }
+      toast(doneToday ? 'Séance validée ✓' : 'Séance retirée');
+
+    } else if (action === 'menu-toggle') {
+      $('#menu').classList.toggle('open');
+    } else if (action === 'export') {
+      exportJSON(); $('#menu').classList.remove('open');
+    } else if (action === 'import') {
+      $('#import-file').click(); $('#menu').classList.remove('open');
+    } else if (action === 'reset') {
+      doReset(); $('#menu').classList.remove('open');
+    } else if (action === 'install') {
+      doInstall();
+    }
+  });
+
+  // Fermer le menu si on clique ailleurs.
+  document.addEventListener('click', (e) => {
+    const menu = $('#menu');
+    if (menu && menu.classList.contains('open') && !e.target.closest('#menu') && !e.target.closest('[data-action=menu-toggle]')) {
+      menu.classList.remove('open');
+    }
+  });
+
+  // Swipe horizontal = changer de séance (écran Séance uniquement).
+  let touchX = null, touchY = null;
+  document.addEventListener('touchstart', (e) => {
+    if (state.ui.view !== 'seance') { touchX = null; return; }
+    const t = e.touches[0];
+    touchX = t.clientX; touchY = t.clientY;
+  }, { passive: true });
+  document.addEventListener('touchend', (e) => {
+    if (touchX == null) return;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - touchX, dy = t.clientY - touchY;
+    touchX = null;
+    if (Math.abs(dx) > 70 && Math.abs(dy) < 50) {
+      const idx = PROGRAM.findIndex((s) => s.id === state.ui.session);
+      const ni = dx < 0 ? idx + 1 : idx - 1;
+      if (ni >= 0 && ni < PROGRAM.length) selectSession(PROGRAM[ni].id);
+    }
+  }, { passive: true });
+
+  /* ---------------- Export / Import / Reset ---------------- */
+  function exportJSON() {
+    const data = JSON.stringify({ ...state, exportedAt: new Date().toISOString() }, null, 2);
+    const blob = new Blob([data], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `carnet-perf-${Logic.todayISO()}.json`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('Export téléchargé');
+  }
+
+  function importJSON(file) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const p = JSON.parse(reader.result);
+        if (typeof p !== 'object' || !p) throw new Error('format');
+        if (!confirm('Remplacer toutes les données actuelles par ce fichier ?')) return;
+        const s = emptyState();
+        state = { ...s, ...p, logs: p.logs || {}, mobDone: p.mobDone || {}, done: p.done || [], ui: { ...s.ui, ...(p.ui || {}) } };
+        save(); render(); toast('Données importées ✓');
+      } catch {
+        toast('Fichier invalide');
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  function doReset() {
+    if (!confirm('Réinitialiser TOUT le carnet ? Cette action est irréversible.')) return;
+    if (!confirm('Vraiment sûr ? Pense à exporter avant.')) return;
+    state = emptyState(); save(); render(); toast('Carnet réinitialisé');
+  }
+
+  /* ---------------- PWA : service worker + installation ---------------- */
+  let deferredPrompt = null;
+  function initPWA() {
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js').catch(() => {});
+      });
+    }
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferredPrompt = e;
+      const b = $('#install-btn');
+      if (b) b.hidden = false;
+    });
+    window.addEventListener('appinstalled', () => {
+      const b = $('#install-btn'); if (b) b.hidden = true;
+      toast('Installé ✓');
+    });
+  }
+  async function doInstall() {
+    if (!deferredPrompt) { toast('Menu du navigateur → « Ajouter à l\'écran d\'accueil »'); return; }
+    deferredPrompt.prompt();
+    await deferredPrompt.userChoice;
+    deferredPrompt = null;
+    const b = $('#install-btn'); if (b) b.hidden = true;
+  }
+
+  /* ---------------- Init ---------------- */
+  function init() {
+    render();
+    // Signale le passage à un nouveau bloc (exercices renouvelés).
+    const blk = currentBlock();
+    if (state.ui.lastBlock == null) { state.ui.lastBlock = blk; save(); }
+    else if (state.ui.lastBlock !== blk) {
+      state.ui.lastBlock = blk; save();
+      setTimeout(() => toast(`Nouveau bloc ${blk + 1} — exercices renouvelés`), 600);
+    }
+    const fileInput = $('#import-file');
+    if (fileInput) fileInput.addEventListener('change', (e) => {
+      if (e.target.files && e.target.files[0]) importJSON(e.target.files[0]);
+      e.target.value = '';
+    });
+    initPWA();
+  }
+
+  document.addEventListener('DOMContentLoaded', init);
+})();
