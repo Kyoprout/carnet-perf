@@ -280,6 +280,64 @@ body{
 
 .swipe-hint{text-align:center;padding:22px 0 0;}
 
+/* ---------- Séries (chips + avancement) ---------- */
+.setline{display:flex;align-items:center;gap:12px;margin:2px 0 4px;}
+.setline-lbl{font-size:10px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);flex:0 0 auto;}
+.setchips{display:flex;gap:10px;flex:1;}
+.setchip{
+  font-family:var(--display);font-size:14px;font-weight:600;color:var(--faint);
+  font-variant-numeric:tabular-nums;min-width:16px;text-align:center;
+}
+.setchip.on{color:var(--green);animation:popIn .25s var(--ease) both;}
+.setundo{
+  background:none;border:0;color:var(--faint);font-size:15px;cursor:pointer;padding:4px 2px;
+  transition:color .15s var(--ease);
+}
+.setundo:hover{color:var(--neg);}
+.finish-link{
+  display:block;width:100%;background:none;border:0;text-align:left;cursor:pointer;
+  color:var(--faint);font-family:inherit;font-size:12px;padding:9px 0 0;
+  transition:color .15s var(--ease);
+}
+.finish-link:hover{color:var(--dim);}
+
+/* ---------- Note par exercice ---------- */
+.note-input{
+  display:block;width:100%;background:none;border:0;border-bottom:1px dashed var(--line-2);
+  color:var(--dim);font-family:inherit;font-size:12.5px;font-style:italic;
+  padding:10px 0 6px;margin-top:12px;border-radius:0;
+  transition:border-color .2s var(--ease),color .2s var(--ease);
+}
+.note-input:focus{outline:none;border-bottom-color:var(--green);color:var(--text);}
+.note-input::placeholder{color:var(--faint);}
+
+/* ---------- Minuteur de repos ---------- */
+#rest{
+  position:fixed;left:0;right:0;bottom:calc(74px + env(safe-area-inset-bottom));z-index:35;
+  display:flex;justify-content:center;padding:0 20px;
+  opacity:0;transform:translateY(10px);pointer-events:none;
+  transition:opacity .3s var(--ease),transform .3s var(--ease);
+}
+#rest.show{opacity:1;transform:none;pointer-events:auto;}
+.rest-inner{
+  width:min(400px,100%);background:var(--overlay);border:1px solid var(--line-2);
+  border-radius:4px;padding:10px 14px 12px;cursor:pointer;
+  font-family:inherit;color:inherit;text-align:left;
+  box-shadow:0 14px 36px rgba(0,0,0,.55);
+}
+.rest-line{display:block;height:2px;background:var(--line);border-radius:1px;overflow:hidden;margin-bottom:8px;}
+.rest-line i{
+  display:block;height:100%;width:100%;
+  background:linear-gradient(90deg,var(--green),var(--green-deep));
+  transition:width .25s linear;
+}
+.rest-row{display:flex;align-items:baseline;justify-content:space-between;gap:10px;}
+.rest-time{font-family:var(--display);font-size:19px;font-weight:700;font-variant-numeric:tabular-nums;color:var(--text);}
+.rest-lbl{font-size:10.5px;color:var(--faint);letter-spacing:.06em;text-transform:uppercase;}
+#rest.over .rest-time{color:var(--green);}
+#rest.over .rest-lbl{color:var(--green);}
+#rest.over .rest-inner{border-color:var(--green-line);animation:fullGlow .9s ease-in-out infinite alternate;}
+
 /* ---------- Écran Progrès ---------- */
 .stats{display:flex;gap:36px;margin:26px 2px 30px;}
 .stat{display:flex;align-items:baseline;gap:12px;}
@@ -341,6 +399,28 @@ body{
 .spark .dot-rec{fill:var(--green);}
 .spark-empty{width:76px;flex:0 0 auto;}
 .rec-empty{text-align:center;color:var(--dim);font-size:13.5px;line-height:1.7;padding:40px 16px;}
+
+/* Courbe détaillée dépliable (même accordéon que la séance) */
+.rec-item .rec-row{border-bottom:0;}
+.rec-item{border-bottom:1px solid var(--line);}
+.rec-row.openable{cursor:pointer;}
+.rec-item .chev{margin-left:2px;}
+.rec-item.open .chev{transform:rotate(90deg);color:var(--green);}
+.rec-chartwrap{display:grid;grid-template-rows:0fr;transition:grid-template-rows .4s var(--ease);}
+.rec-item.open .rec-chartwrap{grid-template-rows:1fr;}
+.rec-chartinner{overflow:hidden;min-height:0;}
+.rec-chartpad{padding:4px 0 16px;}
+.bigchart{display:block;width:100%;height:auto;}
+.bc-line{
+  fill:none;stroke:var(--green);stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round;
+  stroke-dasharray:1;stroke-dashoffset:1;
+}
+.rec-item.open .bc-line{animation:sparkDraw .9s var(--ease) forwards .1s;}
+.bc-base{stroke:var(--line-2);stroke-width:1;}
+.bc-dot{fill:var(--faint);}
+.bc-rec{fill:var(--green);}
+.bc-txt{fill:var(--faint);font-family:var(--font);font-size:8.5px;letter-spacing:.04em;}
+.bc-max{fill:var(--dim);}
 
 .foot-note{text-align:center;color:var(--faint);font-size:10.5px;padding:34px 16px 0;}
 

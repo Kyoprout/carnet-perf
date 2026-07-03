@@ -78,6 +78,17 @@ python tools/gen-icons.py
   reps/hold : durcir l'exercice plutôt que forcer. Une grosse baisse volontaire
   (> 7 % vs la séance d'avant) démarre un nouveau cycle — pas de décharges en
   cascade.
+- **Séries** : chaque exo se logge série par série (« Valider la série 2/4 ») ;
+  l'entrée du jour stocke `sets:[8,8,7]`. La progression est calée sur la série
+  la plus faible, le e1RM/les records sur la meilleure. Les séries en cours
+  survivent à un rechargement (`pending`). Anciennes entrées `{reps}`/`{seconds}`
+  toujours lisibles.
+- **Minuteur de repos** : démarre à chaque série validée — explosif 2 min 30,
+  composé 2 min, isolation 90 s, coiffe 60 s, gainage 60 s. Bip + vibration à la
+  fin, tap pour passer.
+- **Notes par exercice** : champ libre persistant (hauteur de box, réglages…).
+- **Courbe détaillée** : dans Progrès, taper une ligne de record déplie la
+  courbe complète de l'historique (records marqués, max e1RM, dates).
 - **Assiduité** : séances du mois, série de semaines consécutives (avec tolérance
   pour la semaine en cours), bande des 21 derniers jours, ✓ par séance/semaine.
 - **Blocs (rotation tous les 2 mois)** : chaque séance est faite de *slots*

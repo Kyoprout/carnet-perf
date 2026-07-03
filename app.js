@@ -15,9 +15,11 @@
   const emptyState = () => ({
     schema: SCHEMA,
     programStart: Logic.todayISO(), // ancre de la rotation des blocs (2 mois)
-    logs: {},        // exId -> [ {date, weight?, reps?, seconds?}, ... ] trié par date
+    logs: {},        // exId -> [ {date, weight?, sets:[...]}, ... ] trié par date (compat: reps/seconds)
     mobDone: {},     // exId -> [ 'YYYY-MM-DD', ... ]
     done: [],        // [ {date, sessionId}, ... ]
+    notes: {},       // exId -> note libre (hauteur de box, réglages…)
+    pending: {},     // exId -> { weight?, sets:[...] } séries validées de l'exo en cours
     ui: { view: 'seance', session: PROGRAM[0].id },
   });
 
@@ -30,7 +32,12 @@
       if (!raw) return emptyState();
       const p = JSON.parse(raw);
       const s = emptyState();
-      return { ...s, ...p, logs: p.logs || {}, mobDone: p.mobDone || {}, done: p.done || [], ui: { ...s.ui, ...(p.ui || {}) } };
+      return {
+        ...s, ...p,
+        logs: p.logs || {}, mobDone: p.mobDone || {}, done: p.done || [],
+        notes: p.notes || {}, pending: p.pending || {},
+        ui: { ...s.ui, ...(p.ui || {}) },
+      };
     } catch {
       return emptyState();
     }
@@ -73,6 +80,85 @@
   /* ---------------- Blocs / rotation des variantes ---------------- */
   const currentBlock = () => Logic.blockIndex(state.programStart);
   const activeEx = (slot) => slot.variants[currentBlock() % slot.variants.length];
+
+  // Nombre de séries prévues : premier nombre de la cible ("4 × 8" → 4).
+  const nsets = (ex) => parseInt(ex.target, 10) || 3;
+
+  // Repos conseillé (secondes) selon la catégorie — l'explosif récupère à fond.
+  const REST_BY_CAT = { explosif: 150, compose: 120, isolation: 90, coiffe: 60 };
+  const restFor = (ex) => (ex.type === 'hold' ? 60 : (REST_BY_CAT[ex.cat] || 90));
+
+  /* ---------------- Minuteur de repos ---------------- */
+  let restState = null;   // { endAt, total }
+  let restTimer = null;
+  let audioCtx = null;    // créé lors d'un geste utilisateur (contrainte iOS)
+
+  function ensureAudio() {
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+    } catch { /* pas d'audio : le minuteur reste visuel */ }
+  }
+  function beep() {
+    if (!audioCtx) return;
+    try {
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const t = audioCtx.currentTime;
+      [0, .18, .36].forEach((off, i) => {
+        const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.frequency.value = i === 2 ? 1318 : 880;
+        o.connect(g); g.connect(audioCtx.destination);
+        g.gain.setValueAtTime(.001, t + off);
+        g.gain.exponentialRampToValueAtTime(.35, t + off + .02);
+        g.gain.exponentialRampToValueAtTime(.001, t + off + .16);
+        o.start(t + off); o.stop(t + off + .18);
+      });
+    } catch { /* silencieux */ }
+  }
+
+  function restEl() {
+    let el = $('#rest');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'rest';
+      el.innerHTML = `<button class="rest-inner" data-action="rest-skip">
+        <span class="rest-line"><i></i></span>
+        <span class="rest-row"><b class="rest-time">0:00</b><span class="rest-lbl">repos — tape pour passer</span></span>
+      </button>`;
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+
+  function startRest(ex) {
+    const total = restFor(ex);
+    restState = { endAt: Date.now() + total * 1000, total };
+    const el = restEl();
+    el.classList.add('show'); el.classList.remove('over');
+    clearInterval(restTimer);
+    restTimer = setInterval(tickRest, 200);
+    tickRest();
+  }
+  function tickRest() {
+    if (!restState) return;
+    const el = restEl();
+    const left = Math.max(0, restState.endAt - Date.now());
+    const s = Math.ceil(left / 1000);
+    $('.rest-time', el).textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    $('.rest-line i', el).style.width = (left / (restState.total * 1000) * 100) + '%';
+    if (left <= 0) {
+      clearInterval(restTimer); restTimer = null; restState = null;
+      el.classList.add('over');
+      $('.rest-lbl', el).textContent = 'go !';
+      beep();
+      if (navigator.vibrate) navigator.vibrate([120, 60, 120]);
+      setTimeout(() => el.classList.remove('show', 'over'), 2200);
+    }
+  }
+  function stopRest() {
+    clearInterval(restTimer); restTimer = null; restState = null;
+    const el = $('#rest'); if (el) el.classList.remove('show', 'over');
+  }
 
   // L'exo a-t-il été loggé aujourd'hui ?
   const loggedToday = (ex) => {
@@ -218,16 +304,36 @@
       : `<div class="exlast-mini">${last ? `<b>${esc(last)}</b>` : '<b class="muted">—</b>'}
           ${tr ? `<span class="trend ${tr}">${TREND_GLYPH[tr]}</span>` : ''}</div>`;
 
-    // Champs selon le type (pas de steppers pour un poids inconnu : saisie libre).
+    // Séries en cours (validées une à une) + champs selon le type.
+    const pend = state.pending[ex.id] || null;
+    const k = pend ? pend.sets.length : 0;
+    const n = nsets(ex);
+    // Prochaine série pré-remplie : valeur de la série précédente, sinon suggestion.
+    const nextVal = pend && pend.sets.length ? pend.sets[pend.sets.length - 1] : null;
     let fields = '';
     if (ex.type === 'charge') {
-      fields = stepField('Charge · kg', 'weight', sg.prefill.weight, ex.inc || 2.5, true)
-             + stepField(`Reps${ex.perSide ? ' · côté' : ''}`, 'reps', sg.prefill.reps, 1, false);
+      fields = stepField('Charge · kg', 'weight', pend && pend.weight != null ? pend.weight : sg.prefill.weight, ex.inc || 2.5, true)
+             + stepField(`Reps${ex.perSide ? ' · côté' : ''}`, 'reps', nextVal ?? sg.prefill.reps, 1, false);
     } else if (ex.type === 'reps') {
-      fields = stepField(`Reps${ex.perSide ? ' · côté' : ''}`, 'reps', sg.prefill.reps, 1, false);
+      fields = stepField(`Reps${ex.perSide ? ' · côté' : ''}`, 'reps', nextVal ?? sg.prefill.reps, 1, false);
     } else if (ex.type === 'hold') {
-      fields = stepField(`Secondes${ex.perSide ? ' · côté' : ''}`, 'seconds', sg.prefill.seconds, 5, false);
+      fields = stepField(`Secondes${ex.perSide ? ' · côté' : ''}`, 'seconds', nextVal ?? sg.prefill.seconds, 5, false);
     }
+
+    // Ligne d'avancement des séries : chips validées + points restants.
+    const chips = Array.from({ length: n }, (_, i) =>
+      i < k ? `<span class="setchip on">${pend.sets[i]}</span>` : `<span class="setchip">·</span>`
+    ).join('');
+    const setline = `
+      <div class="setline">
+        <span class="setline-lbl">Série ${Math.min(k + 1, n)}/${n}</span>
+        <div class="setchips">${chips}</div>
+        ${k > 0 ? `<button class="setundo" data-action="undo-set" data-ex="${ex.id}" aria-label="annuler la dernière série">↩</button>` : ''}
+      </div>`;
+    const validateLbl = k + 1 >= n ? 'Valider la dernière série' : `Valider la série ${k + 1}/${n}`;
+    const finishLink = k > 0 && k < n
+      ? `<button class="finish-link" data-action="finish-ex" data-ex="${ex.id}">Terminer l'exo maintenant (${k} série${k > 1 ? 's' : ''})</button>`
+      : '';
 
     const reminders = (sg.reminders || []).map((r) => `<li>${esc(r)}</li>`).join('');
     const plan = (sg.plan && sg.plan.length)
@@ -239,10 +345,11 @@
     const sgLabel = sg.stalled ? 'Plateau' : (sg.resumed ? 'Reprise' : 'Suggestion');
 
     const histRows = hist.slice(-6).reverse().map((e) => {
+      const sets = Logic.setsOf(e).join('·');
       let v = '';
-      if (ex.type === 'charge') v = `${Logic.fmtKg(e.weight)} kg × ${e.reps}`;
-      else if (ex.type === 'reps') v = `${e.reps} reps`;
-      else if (ex.type === 'hold') v = `${e.seconds} s`;
+      if (ex.type === 'charge') v = `${Logic.fmtKg(e.weight)} kg × ${sets}`;
+      else if (ex.type === 'reps') v = `${sets} reps`;
+      else if (ex.type === 'hold') v = `${sets} s`;
       return `<li><span>${Logic.fmtDateShort(e.date)}</span><b>${v}</b></li>`;
     }).join('');
 
@@ -264,8 +371,11 @@
           ${oneRM}
         </div>
         <div class="steps">${fields}</div>
-        <button class="linkbtn strong" data-action="save-log" data-ex="${ex.id}"><span>Enregistrer</span><span class="arrow">⟶</span></button>
+        ${setline}
+        <button class="linkbtn strong" data-action="validate-set" data-ex="${ex.id}"><span>${validateLbl}</span><span class="arrow">⟶</span></button>
+        ${finishLink}
         ${hist.length ? `<details class="hist"><summary>Historique · ${hist.length}</summary><ul class="hist-list">${histRows}</ul></details>` : ''}
+        <input class="note-input" data-note="${ex.id}" value="${esc(state.notes[ex.id] || '')}" placeholder="✎ note — hauteur de box, réglages…">
       </div></div></div>
     </li>`;
   }
@@ -336,6 +446,44 @@
     return n;
   }
 
+  // Grande courbe d'un exercice : tout l'historique, records marqués en vert.
+  function bigChart(ex, hist) {
+    const pts = hist
+      .map((e) => ({ date: e.date, score: Logic.scoreOf(ex, e) }))
+      .filter((p) => p.score != null);
+    if (pts.length < 2) return '';
+    const W = 340, H = 110, padX = 6, padT = 14, padB = 22;
+    const min = Math.min(...pts.map((p) => p.score));
+    const max = Math.max(...pts.map((p) => p.score));
+    const span = (max - min) || 1;
+    const X = (i) => padX + (i / (pts.length - 1)) * (W - 2 * padX);
+    const Y = (s) => H - padB - ((s - min) / span) * (H - padT - padB);
+    // repère les nouveaux records au fil du temps
+    let best = -Infinity;
+    const dots = pts.map((p, i) => {
+      const isRec = p.score > best + 1e-9;
+      if (isRec) best = p.score;
+      return `<circle cx="${X(i).toFixed(1)}" cy="${Y(p.score).toFixed(1)}" r="${isRec ? 3 : 2}" class="${isRec ? 'bc-rec' : 'bc-dot'}"/>`;
+    }).join('');
+    const line = pts.map((p, i) => `${X(i).toFixed(1)},${Y(p.score).toFixed(1)}`).join(' ');
+    const area = `${padX},${H - padB} ${line} ${(W - padX).toFixed(1)},${H - padB}`;
+    const fmtY = (s) => ex.type === 'charge' ? `${Logic.fmtKg(s)} kg (e1RM)` : (ex.type === 'hold' ? `${Math.round(s)} s` : `${Math.round(s)} reps`);
+    return `
+    <svg class="bigchart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
+      <defs><linearGradient id="bcg-${ex.id}" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#4ADE80" stop-opacity=".16"/>
+        <stop offset="1" stop-color="#4ADE80" stop-opacity="0"/>
+      </linearGradient></defs>
+      <polygon points="${area}" fill="url(#bcg-${ex.id})"/>
+      <line x1="${padX}" y1="${H - padB}" x2="${W - padX}" y2="${H - padB}" class="bc-base"/>
+      <polyline pathLength="1" points="${line}" class="bc-line"/>
+      ${dots}
+      <text x="${padX}" y="${H - 7}" class="bc-txt">${Logic.fmtDateShort(pts[0].date)}</text>
+      <text x="${W - padX}" y="${H - 7}" text-anchor="end" class="bc-txt">${Logic.fmtDateShort(pts[pts.length - 1].date)}</text>
+      <text x="${W - padX}" y="${padT - 4}" text-anchor="end" class="bc-txt bc-max">max ${fmtY(max)}</text>
+    </svg>`;
+  }
+
   function recordRow(ex, isActive) {
     const activeDot = isActive ? '<span class="rec-active" title="au programme ce bloc"></span>' : '';
     if (ex.type === 'mob') {
@@ -352,20 +500,28 @@
     const rec = Logic.bestRecord(ex, hist);
     if (!rec) return '';
     let val = '', sub = '';
+    const bestReps = Logic.maxSet(rec.entry);
     if (ex.type === 'charge') {
-      val = `${Logic.fmtKg(rec.entry.weight)}<em>kg</em> × ${rec.entry.reps}`;
+      val = `${Logic.fmtKg(rec.entry.weight)}<em>kg</em> × ${bestReps}`;
       if (ex.cat === 'compose' || ex.cat === 'explosif') sub = `e1RM ≈ ${Logic.fmtKg(rec.score)} kg`;
     } else if (ex.type === 'reps') {
-      val = `${rec.entry.reps}<em>reps</em>`;
+      val = `${bestReps}<em>reps</em>`;
     } else if (ex.type === 'hold') {
-      val = `${rec.entry.seconds}<em>s</em>`;
+      val = `${bestReps}<em>s</em>`;
     }
     const scores = hist.map((e) => Logic.scoreOf(ex, e)).filter((s) => s != null);
-    return `<div class="rec-row">
+    const chart = bigChart(ex, hist);
+    const row = `<div class="rec-row${chart ? ' openable' : ''}"${chart ? ` data-action="toggle-chart" data-ex="${ex.id}"` : ''}>
       <div class="rec-info"><div class="rec-name">${esc(ex.name)}${activeDot}</div>
         <div class="rec-sub">record ${Logic.fmtAgo(rec.date)}</div></div>
       ${sparkline(scores)}
       <div class="rec-val"><div class="rec-num">${val}</div>${sub ? `<div class="rec-sub">${sub}</div>` : ''}</div>
+      ${chart ? '<span class="chev">›</span>' : ''}
+    </div>`;
+    if (!chart) return row;
+    // ligne dépliable : tap → grande courbe (même mécanique accordéon que la séance)
+    return `<div class="rec-item">${row}
+      <div class="rec-chartwrap"><div class="rec-chartinner"><div class="rec-chartpad">${chart}</div></div></div>
     </div>`;
   }
 
@@ -468,8 +624,8 @@
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
-  /* ---------------- Formulaire ---------------- */
-  function readForm(exId) {
+  /* ---------------- Formulaire (une série) ---------------- */
+  function readSetInput(exId) {
     const ex = EXERCISES_BY_ID[exId];
     const row = document.querySelector(`.exrow[data-ex="${exId}"]`);
     const num = (sel) => {
@@ -480,21 +636,48 @@
       const n = Number(v);
       return Number.isFinite(n) ? n : null;
     };
-    const entry = { date: Logic.todayISO() };
     if (ex.type === 'charge') {
       const w = num('[data-field=weight]'), r = num('[data-field=reps]');
       if (w == null || r == null || w < 0 || r <= 0) { toast('Renseigne charge et reps'); return null; }
-      entry.weight = Logic.round05(w); entry.reps = Math.round(r);
-    } else if (ex.type === 'reps') {
+      return { weight: Logic.round05(w), val: Math.round(r) };
+    }
+    if (ex.type === 'reps') {
       const r = num('[data-field=reps]');
       if (r == null || r <= 0) { toast('Renseigne les reps'); return null; }
-      entry.reps = Math.round(r);
-    } else if (ex.type === 'hold') {
+      return { val: Math.round(r) };
+    }
+    if (ex.type === 'hold') {
       const sec = num('[data-field=seconds]');
       if (sec == null || sec <= 0) { toast('Renseigne les secondes'); return null; }
-      entry.seconds = Math.round(sec);
+      return { val: Math.round(sec) };
     }
-    return entry;
+    return null;
+  }
+
+  // Re-rend une seule ligne en la gardant dépliée (entre deux séries).
+  function refreshRowOpen(exId) {
+    const old = document.querySelector(`.exrow[data-ex="${exId}"]`);
+    if (!old) return;
+    const fresh = html2el(renderExRow(EXERCISES_BY_ID[exId]));
+    old.replaceWith(fresh);
+    if (openEx === exId) fresh.classList.add('open');
+  }
+
+  // Fin d'exo : écrit l'entrée du jour à partir des séries validées.
+  function finalizeEx(exId) {
+    const ex = EXERCISES_BY_ID[exId];
+    const pend = state.pending[exId];
+    if (!pend || !pend.sets.length) return;
+    const entry = { date: Logic.todayISO(), sets: pend.sets };
+    if (ex.type === 'charge') entry.weight = pend.weight;
+    delete state.pending[exId];
+    putLog(exId, entry); // putLog sauvegarde aussi l'état
+    toast('Exo terminé ✓');
+    openEx = null;
+    rebuildExList();
+    updateDayProgress();
+    const row = document.querySelector(`.exrow[data-ex="${exId}"]`);
+    if (row && !reducedMotion) row.classList.add('just-saved');
   }
 
   /* ---------------- Événements ---------------- */
@@ -529,17 +712,44 @@
       input.classList.remove('roll-up', 'roll-down'); void input.offsetWidth;
       input.classList.add(step > 0 ? 'roll-up' : 'roll-down');
 
-    } else if (action === 'save-log') {
+    } else if (action === 'validate-set') {
       const exId = t.dataset.ex;
-      const entry = readForm(exId);
-      if (!entry) return;
-      putLog(exId, entry);
-      toast('Enregistré ✓');
-      openEx = null;
-      rebuildExList();
-      updateDayProgress();
-      const row = document.querySelector(`.exrow[data-ex="${exId}"]`);
-      if (row && !reducedMotion) row.classList.add('just-saved');
+      const ex = EXERCISES_BY_ID[exId];
+      const input = readSetInput(exId);
+      if (!input) return;
+      ensureAudio(); // contexte audio créé sur le geste (contrainte iOS)
+      const pend = state.pending[exId] || { sets: [] };
+      if (input.weight != null) pend.weight = input.weight;
+      pend.sets.push(input.val);
+      state.pending[exId] = pend;
+      save();
+      if (pend.sets.length >= nsets(ex)) {
+        finalizeEx(exId);
+        startRest(ex); // repos avant l'exo suivant
+      } else {
+        refreshRowOpen(exId);
+        startRest(ex);
+      }
+
+    } else if (action === 'undo-set') {
+      const exId = t.dataset.ex;
+      const pend = state.pending[exId];
+      if (pend && pend.sets.length) {
+        pend.sets.pop();
+        if (!pend.sets.length) delete state.pending[exId];
+        save();
+        refreshRowOpen(exId);
+      }
+
+    } else if (action === 'finish-ex') {
+      finalizeEx(t.dataset.ex);
+
+    } else if (action === 'rest-skip') {
+      stopRest();
+
+    } else if (action === 'toggle-chart') {
+      const item = t.closest('.rec-item');
+      if (item) item.classList.toggle('open');
 
     } else if (action === 'mark-mob') {
       const exId = t.dataset.ex;
@@ -576,6 +786,20 @@
     } else if (action === 'install') {
       doInstall();
     }
+  });
+
+  // Notes par exercice : sauvegarde automatique (légèrement différée) à la frappe.
+  let noteTimer = null;
+  document.addEventListener('input', (e) => {
+    const el = e.target.closest('[data-note]');
+    if (!el) return;
+    clearTimeout(noteTimer);
+    noteTimer = setTimeout(() => {
+      const v = el.value.trim();
+      if (v) state.notes[el.dataset.note] = v;
+      else delete state.notes[el.dataset.note];
+      save();
+    }, 350);
   });
 
   // Fermer le menu si on clique ailleurs.
@@ -626,7 +850,12 @@
         if (typeof p !== 'object' || !p) throw new Error('format');
         if (!confirm('Remplacer toutes les données actuelles par ce fichier ?')) return;
         const s = emptyState();
-        state = { ...s, ...p, logs: p.logs || {}, mobDone: p.mobDone || {}, done: p.done || [], ui: { ...s.ui, ...(p.ui || {}) } };
+        state = {
+          ...s, ...p,
+          logs: p.logs || {}, mobDone: p.mobDone || {}, done: p.done || [],
+          notes: p.notes || {}, pending: p.pending || {},
+          ui: { ...s.ui, ...(p.ui || {}) },
+        };
         save(); render(); toast('Données importées ✓');
       } catch {
         toast('Fichier invalide');

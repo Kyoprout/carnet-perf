@@ -69,13 +69,28 @@ const Logic = (() => {
 
   const daysUntil = (iso) => Math.round((parseISO(iso) - parseISO(todayISO())) / 86400000);
 
+  /* ---------- Séries ----------
+   * Nouvelles entrées : { sets:[8,8,7] } (reps ou secondes par série).
+   * Compat : anciennes entrées { reps } / { seconds } lues comme une série unique.
+   */
+  const setsOf = (entry) => {
+    if (!entry) return [];
+    if (entry.sets && entry.sets.length) return entry.sets;
+    if (entry.reps != null) return [entry.reps];
+    if (entry.seconds != null) return [entry.seconds];
+    return [];
+  };
+  const minSet = (entry) => { const s = setsOf(entry); return s.length ? Math.min(...s) : null; };
+  const maxSet = (entry) => { const s = setsOf(entry); return s.length ? Math.max(...s) : null; };
+
   /* ---------- Tendance ---------- */
-  // Score de progression selon le type (pour comparer deux séances).
+  // Score de progression selon le type (meilleure série pour comparer deux séances).
   const scoreOf = (ex, entry) => {
     if (!entry) return null;
-    if (ex.type === 'charge') return (entry.weight || 0) * (1 + (entry.reps || 0) / 30);
-    if (ex.type === 'reps')   return entry.reps || 0;
-    if (ex.type === 'hold')   return entry.seconds || 0;
+    const best = maxSet(entry);
+    if (best == null) return null;
+    if (ex.type === 'charge') return (entry.weight || 0) * (1 + best / 30);
+    if (ex.type === 'reps' || ex.type === 'hold') return best;
     return null;
   };
 
@@ -144,9 +159,10 @@ const Logic = (() => {
   const lastLabel = (ex, history) => {
     if (!history || !history.length) return null;
     const e = history[history.length - 1];
-    if (ex.type === 'charge') return `${fmtKg(e.weight)} kg × ${e.reps}`;
-    if (ex.type === 'reps')   return `${e.reps} reps`;
-    if (ex.type === 'hold')   return `${e.seconds} s`;
+    const sets = setsOf(e).join('·');
+    if (ex.type === 'charge') return `${fmtKg(e.weight)} kg × ${sets}`;
+    if (ex.type === 'reps')   return `${sets} reps`;
+    if (ex.type === 'hold')   return `${sets} s`;
     return null;
   };
 
@@ -183,7 +199,7 @@ const Logic = (() => {
           // Stagner sur la coiffe est normal et souhaitable : on ne décharge pas, on ne force pas.
           out = {
             text: `${stalls} séances au même niveau — normal pour la coiffe : reste à ${fmtKg(last.weight)} kg, priorité contrôle.`,
-            prefill: { weight: last.weight, reps: Math.min(last.reps, high) },
+            prefill: { weight: last.weight, reps: Math.min(minSet(last), high) },
             stalled: true, noPlan: true,
           };
         } else {
@@ -196,14 +212,15 @@ const Logic = (() => {
           };
           if (ex.cat === 'explosif') reminders.push('Profite de la décharge pour retrouver de la vitesse maximale.');
         }
-      } else if (last.reps < high) {
-        // On garde la charge, on ajoute une rep.
+      } else if (minSet(last) < high) {
+        // La série la plus faible n'a pas atteint la cible haute : même charge, +1 rep.
+        const wk = minSet(last);
         out = {
-          text: `Garde ${fmtKg(last.weight)} kg — vise ${last.reps + 1} reps (jusqu'à ${high}).`,
-          prefill: { weight: last.weight, reps: last.reps + 1 },
+          text: `Garde ${fmtKg(last.weight)} kg — vise ${wk + 1} reps sur toutes les séries (jusqu'à ${high}).`,
+          prefill: { weight: last.weight, reps: wk + 1 },
         };
       } else {
-        // Cible haute atteinte : on monte la charge et on redescend en reps.
+        // Toutes les séries à la cible haute : on monte la charge, retour à `low` reps.
         const inc = ex.cat === 'coiffe' ? Math.min(ex.inc, 1) : ex.inc; // coiffe : incrément plafonné
         const w = round05(last.weight + inc);
         out = {
@@ -212,9 +229,9 @@ const Logic = (() => {
         };
       }
       out.reminders = reminders;
-      // 1RM estimé : uniquement mouvements composés/explosifs, et seulement s'il y a une charge.
+      // 1RM estimé : uniquement mouvements composés/explosifs (meilleure série).
       if (last && (ex.cat === 'compose' || ex.cat === 'explosif')) {
-        out.oneRM = epley1RM(last.weight, last.reps);
+        out.oneRM = epley1RM(last.weight, maxSet(last));
       }
       // Plan des prochaines séances si on connaît le point de départ.
       if (!out.noPlan && typeof out.prefill.weight === 'number') {
@@ -227,29 +244,31 @@ const Logic = (() => {
     if (ex.type === 'reps') {
       if (!last) return { text: `Vise ${ex.low} reps propres.`, prefill: { reps: ex.low }, reminders };
       const stalls = stallCount(ex, history);
+      const wk = minSet(last);
       if (stalls >= STALL_THRESHOLD) {
         return {
           text: `${stalls} séances au même nombre — durcis l'exercice (hauteur, amplitude, tempo) plutôt que forcer le compte.`,
-          prefill: { reps: last.reps }, reminders, stalled: true,
+          prefill: { reps: wk }, reminders, stalled: true,
         };
       }
-      return { text: `Ajoute une rep — vise ${last.reps + 1}.`, prefill: { reps: last.reps + 1 }, reminders };
+      return { text: `Ajoute une rep — vise ${wk + 1} sur toutes les séries.`, prefill: { reps: wk + 1 }, reminders };
     }
 
     // ----- Type hold (gainage) : +5 s quand la cible est tenue -----
     if (ex.type === 'hold') {
       if (!last) return { text: `Tiens ${ex.low} s en contrôle.`, prefill: { seconds: ex.low }, reminders };
       const stalls = stallCount(ex, history);
+      const wk = minSet(last);
       if (stalls >= STALL_THRESHOLD) {
         return {
           text: `${stalls} séances au même temps — durcis la position (levier, surface instable) plutôt que rallonger.`,
-          prefill: { seconds: last.seconds }, reminders, stalled: true,
+          prefill: { seconds: wk }, reminders, stalled: true,
         };
       }
-      if (last.seconds < ex.low)
+      if (wk < ex.low)
         return { text: `Reviens à la cible : tiens ${ex.low} s.`, prefill: { seconds: ex.low }, reminders };
-      const s = last.seconds + 5;
-      return { text: `Tenu ${last.seconds} s — vise ${s} s (+5 s).`, prefill: { seconds: s }, reminders };
+      const s = wk + 5;
+      return { text: `Tenu ${wk} s — vise ${s} s (+5 s).`, prefill: { seconds: s }, reminders };
     }
 
     // ----- Type mob : simple coche -----
@@ -306,6 +325,7 @@ const Logic = (() => {
     todayISO, toISO, parseISO, addDays, weekKey, fmtDateShort, fmtAgo, daysSince,
     addMonths, blockIndex, nextRotationISO, daysUntil,
     trend, lastLabel, suggest, stallCount, projectCharge, scoreOf, bestRecord,
+    setsOf, minSet, maxSet,
     sessionsThisMonth, weekStreak, activityBand, doneThisWeek, doneToday,
   };
 })();
