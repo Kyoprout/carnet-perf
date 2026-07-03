@@ -1,5 +1,5 @@
 /* sw.js — Service worker : app shell hors-ligne + cache runtime des polices. */
-const VERSION = 'carnet-v11';
+const VERSION = 'carnet-v12';
 const SHELL = `${VERSION}-shell`;
 const RUNTIME = `${VERSION}-runtime`;
 

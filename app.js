@@ -9,7 +9,7 @@
 
   const STORAGE_KEY = 'carnet-perf-v1';
   const SCHEMA = 1;
-  const APP_VERSION = 'v11'; // affiché dans le menu — à bumper avec sw.js
+  const APP_VERSION = 'v12'; // affiché dans le menu — à bumper avec sw.js
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   /* ---------------- État ---------------- */
@@ -21,11 +21,13 @@
     done: [],        // [ {date, sessionId}, ... ]
     notes: {},       // exId -> note libre (hauteur de box, réglages…)
     pending: {},     // exId -> { weight?, sets:[...] } séries validées de l'exo en cours
+    profile: { name: '' }, // profil local (aucun compte, aucun serveur)
     ui: { view: 'seance', session: PROGRAM[0].id },
   });
 
   let state = load();
-  let openEx = null; // exo actuellement déplié (transient)
+  let openEx = null;        // exo actuellement déplié (transient)
+  let profileEdit = false;  // édition du prénom en cours (transient)
 
   function load() {
     try {
@@ -37,6 +39,7 @@
         ...s, ...p,
         logs: p.logs || {}, mobDone: p.mobDone || {}, done: p.done || [],
         notes: p.notes || {}, pending: p.pending || {},
+        profile: { name: '', ...(p.profile || {}) },
         ui: { ...s.ui, ...(p.ui || {}) },
       };
     } catch {
@@ -584,12 +587,46 @@
     $('#nav-ind').style.transform = v === 'progres' ? 'translateX(100%)' : 'translateX(0)';
   }
 
+  /* ---------------- Mire de connexion (profil local) ---------------- */
+  function renderLogin() {
+    const cur = (state.profile && state.profile.name) || '';
+    return `
+    <section class="login">
+      <div class="login-kicker" data-enter>${cur ? 'Profil' : 'Bienvenue'}</div>
+      <h2 class="login-title" data-enter>${cur ? 'Change ton prénom.' : 'Ton carnet t\'attend.'}</h2>
+      <p class="login-sub" data-enter>Ton prénom s'affiche en haut de l'app. Tout reste sur ton téléphone — aucun compte, aucun serveur.</p>
+      <input class="login-input" id="login-name" data-enter value="${esc(cur)}" placeholder="Ton prénom"
+        maxlength="20" autocomplete="given-name" autocapitalize="words" enterkeyhint="go">
+      <button class="linkbtn strong" data-action="login" data-enter><span>${cur ? 'Enregistrer' : 'C\'est parti'}</span><span class="arrow">⟶</span></button>
+      ${cur ? `<button class="login-cancel" data-action="login-cancel" data-enter>Annuler</button>` : ''}
+    </section>`;
+  }
+
+  // Prénom dans la barre du haut.
+  function syncWho() {
+    const who = $('#who');
+    if (!who) return;
+    const name = (state.profile && state.profile.name) || '';
+    who.textContent = name;
+    who.hidden = !name || document.body.classList.contains('login-mode');
+  }
+
   function render() {
     openEx = null;
     const app = $('#app');
+    // Pas encore de profil (ou édition demandée) → mire de connexion.
+    if (!(state.profile && state.profile.name) || profileEdit) {
+      document.body.classList.add('login-mode');
+      app.innerHTML = renderLogin();
+      playEnter(app);
+      syncWho();
+      return;
+    }
+    document.body.classList.remove('login-mode');
     app.innerHTML = state.ui.view === 'progres' ? renderProgres() : renderSeance();
     playEnter(app);
     syncNav();
+    syncWho();
     if (state.ui.view === 'progres') attendanceIntro();
     const pick = $('.pick.active');
     if (pick) pick.scrollIntoView({ inline: 'center', block: 'nearest' });
@@ -776,6 +813,22 @@
       }
       toast(doneToday ? 'Séance validée ✓' : 'Séance retirée');
 
+    } else if (action === 'login') {
+      const input = $('#login-name');
+      const v = input ? input.value.trim() : '';
+      if (!v) { toast('Dis-moi ton prénom'); return; }
+      state.profile = { ...state.profile, name: v };
+      profileEdit = false;
+      save(); render();
+      toast(`Salut ${v} 👋`);
+
+    } else if (action === 'login-cancel') {
+      profileEdit = false; render();
+
+    } else if (action === 'profile') {
+      profileEdit = true; render();
+      window.scrollTo({ top: 0 });
+
     } else if (action === 'menu-toggle') {
       $('#menu').classList.toggle('open');
     } else if (action === 'export') {
@@ -786,6 +839,15 @@
       doReset(); $('#menu').classList.remove('open');
     } else if (action === 'install') {
       doInstall();
+    }
+  });
+
+  // Entrée dans le champ prénom = valider.
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target && e.target.id === 'login-name') {
+      e.preventDefault();
+      const b = document.querySelector('[data-action=login]');
+      if (b) b.click();
     }
   });
 
@@ -814,7 +876,7 @@
   // Swipe horizontal = changer de séance (écran Séance uniquement).
   let touchX = null, touchY = null;
   document.addEventListener('touchstart', (e) => {
-    if (state.ui.view !== 'seance') { touchX = null; return; }
+    if (state.ui.view !== 'seance' || document.body.classList.contains('login-mode')) { touchX = null; return; }
     const t = e.touches[0];
     touchX = t.clientX; touchY = t.clientY;
   }, { passive: true });
@@ -855,6 +917,7 @@
           ...s, ...p,
           logs: p.logs || {}, mobDone: p.mobDone || {}, done: p.done || [],
           notes: p.notes || {}, pending: p.pending || {},
+          profile: { name: '', ...(p.profile || {}) },
           ui: { ...s.ui, ...(p.ui || {}) },
         };
         save(); render(); toast('Données importées ✓');
@@ -914,6 +977,15 @@
   /* ---------------- Init ---------------- */
   function init() {
     render();
+    // Splash d'intro : on laisse l'animation se jouer puis on l'efface.
+    const splash = $('#splash');
+    if (splash) {
+      const dur = reducedMotion ? 150 : 1500;
+      setTimeout(() => {
+        splash.classList.add('hide');
+        setTimeout(() => splash.remove(), 600);
+      }, dur);
+    }
     // Signale le passage à un nouveau bloc (exercices renouvelés).
     const blk = currentBlock();
     if (state.ui.lastBlock == null) { state.ui.lastBlock = blk; save(); }

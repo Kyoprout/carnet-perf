@@ -46,6 +46,65 @@ body{
   font-size:10px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);
 }
 
+/* ---------- Splash d'intro ---------- */
+#splash{
+  position:fixed;inset:0;z-index:100;background:var(--bg);
+  background-image:radial-gradient(110% 55% at 50% -12%,rgba(74,222,128,.06),transparent 60%);
+  display:flex;align-items:center;justify-content:center;
+  transition:opacity .5s var(--ease),visibility .5s;
+}
+#splash.hide{opacity:0;visibility:hidden;pointer-events:none;}
+.splash-inner{text-align:center;transform:translateY(-4vh);}
+.splash-logo{
+  font-family:var(--display);font-weight:700;font-size:46px;letter-spacing:-.03em;color:var(--text);
+  opacity:0;transform:translateY(16px);animation:splashUp .7s var(--ease) .12s forwards;
+}
+.splash-logo span{color:var(--green);}
+.splash-line{height:2px;width:130px;margin:16px auto 14px;background:var(--line);border-radius:1px;overflow:hidden;}
+.splash-line i{
+  display:block;height:100%;width:100%;transform:scaleX(0);transform-origin:left;
+  background:linear-gradient(90deg,var(--green),var(--green-deep));
+  box-shadow:0 0 10px rgba(74,222,128,.5);
+  animation:lineDraw .8s var(--ease) .5s forwards;
+}
+.splash-tag{
+  font-size:10px;font-weight:600;letter-spacing:.3em;text-transform:uppercase;color:var(--faint);
+  opacity:0;animation:fadeIn .6s var(--ease) .95s forwards;
+}
+@keyframes splashUp{to{opacity:1;transform:none;}}
+
+/* ---------- Mire de connexion (profil local) ---------- */
+body.login-mode .bottomnav{display:none;}
+.login{padding:11vh 4px 0;}
+.login-kicker{font-size:10px;font-weight:600;letter-spacing:.14em;text-transform:uppercase;color:var(--green);margin-bottom:12px;}
+.login-title{font-family:var(--display);font-weight:700;font-size:38px;letter-spacing:-.03em;line-height:1.05;margin:0 0 14px;}
+.login-sub{color:var(--dim);font-size:13.5px;line-height:1.6;margin:0 0 38px;}
+.login-input{
+  display:block;width:100%;background:none;border:0;border-bottom:1.5px solid var(--line-2);
+  color:var(--text);font-family:var(--display);font-size:27px;font-weight:600;
+  padding:8px 2px 12px;border-radius:0;letter-spacing:-.01em;
+  transition:border-color .25s var(--ease);
+}
+.login-input:focus{outline:none;border-bottom-color:var(--green);}
+.login-input::placeholder{color:var(--faint);font-weight:500;}
+.login .linkbtn{margin-top:30px;}
+.login-cancel{
+  background:none;border:0;color:var(--faint);font-family:inherit;font-size:12px;
+  padding:16px 0 0;cursor:pointer;transition:color .15s var(--ease);
+}
+.login-cancel:hover{color:var(--dim);}
+
+/* Prénom dans la barre du haut */
+.who{
+  background:none;border:0;color:var(--dim);cursor:pointer;
+  font-family:var(--display);font-weight:600;font-size:13px;letter-spacing:-.01em;
+  display:inline-flex;align-items:center;gap:6px;padding:4px 0;
+  transition:color .2s var(--ease);
+}
+.who::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--green);}
+.who:hover{color:var(--text);}
+.who[hidden]{display:none;}
+
 /* ---------- Barre du haut ---------- */
 .topbar{
   display:flex;align-items:baseline;justify-content:space-between;

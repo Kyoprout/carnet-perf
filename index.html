@@ -24,11 +24,21 @@
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
+  <!-- Splash d'intro : visible immédiatement, masqué par app.js après l'animation -->
+  <div id="splash" aria-hidden="true">
+    <div class="splash-inner">
+      <div class="splash-logo">Carnet<span>↗</span></div>
+      <div class="splash-line"><i></i></div>
+      <div class="splash-tag">perf &amp; assiduité</div>
+    </div>
+  </div>
+
   <header class="topbar">
     <div class="brand">
       <div class="brand-txt"><h1>Carnet<span class="mark">↗</span></h1></div>
     </div>
     <div class="topbar-actions">
+      <button id="who" class="who" data-action="profile" hidden></button>
       <button id="install-btn" class="icon-btn" data-action="install" hidden>Installer</button>
       <button class="icon-btn" data-action="menu-toggle" aria-label="Menu">⋯</button>
     </div>
