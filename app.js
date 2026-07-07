@@ -9,7 +9,7 @@
 
   const STORAGE_KEY = 'carnet-perf-v1';
   const SCHEMA = 1;
-  const APP_VERSION = 'v12'; // affiché dans le menu — à bumper avec sw.js
+  const APP_VERSION = 'v13'; // affiché dans le menu — à bumper avec sw.js
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   /* ---------------- État ---------------- */
@@ -22,12 +22,17 @@
     notes: {},       // exId -> note libre (hauteur de box, réglages…)
     pending: {},     // exId -> { weight?, sets:[...] } séries validées de l'exo en cours
     profile: { name: '' }, // profil local (aucun compte, aucun serveur)
+    sessionOrder: PROGRAM.map((s) => s.id), // ordre des onglets / du balayage
+    // Semaine type (lundi → dimanche) : séance prévue ou null = repos.
+    weekPlan: ['bas-a', 'haut-a', 'mobilite', 'bas-b', 'haut-b', null, null],
     ui: { view: 'seance', session: PROGRAM[0].id },
   });
 
   let state = load();
   let openEx = null;        // exo actuellement déplié (transient)
   let profileEdit = false;  // édition du prénom en cours (transient)
+  let orderEdit = false;    // réorganisation des séances en cours (transient)
+  let planMonth = null;     // { y, m } du mois affiché dans Planning (transient)
 
   function load() {
     try {
@@ -40,6 +45,8 @@
         logs: p.logs || {}, mobDone: p.mobDone || {}, done: p.done || [],
         notes: p.notes || {}, pending: p.pending || {},
         profile: { name: '', ...(p.profile || {}) },
+        sessionOrder: Array.isArray(p.sessionOrder) && p.sessionOrder.length ? p.sessionOrder : s.sessionOrder,
+        weekPlan: Array.isArray(p.weekPlan) && p.weekPlan.length === 7 ? p.weekPlan : s.weekPlan,
         ui: { ...s.ui, ...(p.ui || {}) },
       };
     } catch {
@@ -80,6 +87,18 @@
   }
 
   const sessionById = (id) => PROGRAM.find((s) => s.id === id) || PROGRAM[0];
+
+  // Séances dans l'ordre choisi par l'utilisateur (les inconnues à la fin).
+  function orderedSessions() {
+    const by = Object.fromEntries(PROGRAM.map((s) => [s.id, s]));
+    const seen = new Set();
+    const out = [];
+    for (const id of state.sessionOrder || []) {
+      if (by[id] && !seen.has(id)) { out.push(by[id]); seen.add(id); }
+    }
+    for (const s of PROGRAM) if (!seen.has(s.id)) out.push(s);
+    return out;
+  }
 
   /* ---------------- Blocs / rotation des variantes ---------------- */
   const currentBlock = () => Logic.blockIndex(state.programStart);
@@ -224,7 +243,7 @@
   /* ================= ÉCRAN SÉANCE ================= */
 
   function renderPicker() {
-    const chips = PROGRAM.map((s) => {
+    const chips = orderedSessions().map((s) => {
       const active = s.id === state.ui.session;
       const dot = Logic.doneThisWeek(state.done, s.id) ? '<span class="chip-dot"></span>' : '';
       return `<button class="pick${active ? ' active' : ''}" data-action="select-session" data-session="${s.id}">
@@ -541,7 +560,7 @@
       ).join('')}</div>`
     ).join('');
 
-    const groups = PROGRAM.map((s) => {
+    const groups = orderedSessions().map((s) => {
       const rows = s.exercises.map((slot) => {
         const act = activeEx(slot);
         return slot.variants.map((v) => recordRow(v, slot.variants.length > 1 && v.id === act.id)).join('');
@@ -572,6 +591,108 @@
       <div class="foot-note" data-enter>Données stockées sur cet appareil · aucun compte, aucun serveur.</div>`;
   }
 
+  /* ================= ÉCRAN PLANNING ================= */
+
+  // Initiales d'une séance : "Bas A" → "BA", "Mobilité" → "M".
+  const initialsOf = (s) => s.name.split(/\s+/).map((w) => w[0]).join('').toUpperCase().slice(0, 2);
+  const WEEKDAYS = ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi', 'Dimanche'];
+
+  function renderPlanning() {
+    const now = new Date();
+    const y = planMonth ? planMonth.y : now.getFullYear();
+    const m = planMonth ? planMonth.m : now.getMonth();
+    const todayIso = Logic.todayISO();
+
+    // séances faites par date (dans le mois affiché)
+    const doneByDate = new Map();
+    for (const d of state.done) {
+      if (!doneByDate.has(d.date)) doneByDate.set(d.date, []);
+      doneByDate.get(d.date).push(d.sessionId);
+    }
+
+    // grille : du lundi de la 1re semaine au dimanche de la dernière
+    const first = new Date(y, m, 1);
+    const start = Logic.addDays(first, -((first.getDay() + 6) % 7));
+    const cells = [];
+    let plannedCount = 0, doneCount = 0;
+    for (let i = 0; i < 42; i++) {
+      const d = Logic.addDays(start, i);
+      if (i >= 35 && d.getMonth() !== m && d.getDate() <= 7) break; // 6e semaine inutile
+      const iso = Logic.toISO(d);
+      const inMonth = d.getMonth() === m;
+      const isToday = iso === todayIso;
+      const plannedId = state.weekPlan[(d.getDay() + 6) % 7];
+      const doneIds = doneByDate.get(iso) || [];
+      if (inMonth && plannedId) plannedCount++;
+      if (inMonth && doneIds.length) doneCount++;
+
+      let tag = '';
+      if (doneIds.length) {
+        tag = `<span class="cal-tag done">✓ ${esc(initialsOf(sessionById(doneIds[0])))}</span>`;
+      } else if (plannedId) {
+        const missed = inMonth && iso < todayIso;
+        tag = `<span class="cal-tag ${missed ? 'miss' : 'plan'}">${esc(initialsOf(sessionById(plannedId)))}</span>`;
+      }
+      cells.push(`<div class="cal-day${inMonth ? '' : ' out'}${isToday ? ' today' : ''}">
+        <span class="cal-num">${d.getDate()}</span>${tag}</div>`);
+    }
+
+    const monthName = first.toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' });
+    const wd = ['L', 'M', 'M', 'J', 'V', 'S', 'D'].map((l) => `<span class="cal-wd">${l}</span>`).join('');
+
+    // semaine type (tape pour faire défiler : repos → séances…)
+    const wpRows = WEEKDAYS.map((day, i) => {
+      const id = state.weekPlan[i];
+      const s = id ? sessionById(id) : null;
+      return `<button class="wp-row" data-action="wp-cycle" data-day="${i}" data-enter>
+        <span class="wp-day">${day}</span>
+        <span class="wp-val${s ? '' : ' off'}">${s ? esc(s.name) + ' · ' + esc(s.subtitle) : 'Repos'}</span>
+      </button>`;
+    }).join('');
+
+    return `
+      <header class="sess-head" data-enter>
+        <h2 class="sess-title">Planning</h2>
+        <div class="sess-meta">Prévisionnel du mois · semaine type</div>
+      </header>
+      <div class="cal" data-enter>
+        <div class="cal-head">
+          <button class="cal-nav" data-action="plan-prev" aria-label="mois précédent">‹</button>
+          <span class="cal-month">${esc(monthName)}</span>
+          <button class="cal-nav" data-action="plan-next" aria-label="mois suivant">›</button>
+        </div>
+        <div class="cal-sum">${plannedCount} séance${plannedCount > 1 ? 's' : ''} prévue${plannedCount > 1 ? 's' : ''} · ${doneCount} jour${doneCount > 1 ? 's' : ''} fait${doneCount > 1 ? 's' : ''}</div>
+        <div class="cal-grid">${wd}${cells.join('')}</div>
+      </div>
+      <section class="wp" data-enter>
+        <div class="rec-group-title">Semaine type — tape un jour pour changer</div>
+        ${wpRows}
+      </section>
+      <div class="foot-note" data-enter>Le calendrier projette ta semaine type ; ✓ = séance validée ce jour-là.</div>`;
+  }
+
+  /* ================= ÉCRAN RÉORGANISATION ================= */
+
+  function renderOrderScreen() {
+    const ord = orderedSessions();
+    const rows = ord.map((s, i) => `
+      <div class="order-row" data-enter>
+        <div class="order-name">${esc(s.name)}<span class="order-sub">${esc(s.subtitle)}</span></div>
+        <div class="order-btns">
+          <button class="order-btn" data-action="order-up" data-id="${s.id}" ${i === 0 ? 'disabled' : ''}>↑</button>
+          <button class="order-btn" data-action="order-down" data-id="${s.id}" ${i === ord.length - 1 ? 'disabled' : ''}>↓</button>
+        </div>
+      </div>`).join('');
+    return `
+    <section class="order">
+      <div class="login-kicker" data-enter>Séances</div>
+      <h2 class="login-title" data-enter>Réorganise.</h2>
+      <p class="login-sub" data-enter>Cet ordre s'applique aux onglets et au balayage.</p>
+      ${rows}
+      <button class="linkbtn strong" data-action="order-done" data-enter><span>Terminé</span><span class="arrow">⟶</span></button>
+    </section>`;
+  }
+
   function attendanceIntro() {
     const m = $('#stat-month'), s = $('#stat-streak');
     if (m) animateCount(m, Number(m.dataset.val), 0);
@@ -580,11 +701,12 @@
 
   /* ================= RENDU GLOBAL & NAV ================= */
 
+  const VIEWS = ['seance', 'planning', 'progres'];
   function syncNav() {
     const v = state.ui.view;
-    $('#nav-seance').classList.toggle('active', v === 'seance');
-    $('#nav-progres').classList.toggle('active', v === 'progres');
-    $('#nav-ind').style.transform = v === 'progres' ? 'translateX(100%)' : 'translateX(0)';
+    const idx = Math.max(0, VIEWS.indexOf(v));
+    document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
+    $('#nav-ind').style.transform = `translateX(${idx * 100}%)`;
   }
 
   /* ---------------- Mire de connexion (profil local) ---------------- */
@@ -622,8 +744,19 @@
       syncWho();
       return;
     }
+    // Réorganisation des séances (plein écran, nav masquée).
+    if (orderEdit) {
+      document.body.classList.add('login-mode');
+      app.innerHTML = renderOrderScreen();
+      playEnter(app);
+      syncWho();
+      return;
+    }
     document.body.classList.remove('login-mode');
-    app.innerHTML = state.ui.view === 'progres' ? renderProgres() : renderSeance();
+    app.innerHTML =
+      state.ui.view === 'progres' ? renderProgres()
+      : state.ui.view === 'planning' ? renderPlanning()
+      : renderSeance();
     playEnter(app);
     syncNav();
     syncWho();
@@ -649,15 +782,16 @@
 
   function setView(v) {
     if (state.ui.view === v) return;
-    const dir = v === 'progres' ? 1 : -1;
+    const dir = VIEWS.indexOf(v) > VIEWS.indexOf(state.ui.view) ? 1 : -1;
     transitionTo(dir, () => { state.ui.view = v; save(); });
     window.scrollTo({ top: 0 });
   }
 
   function selectSession(id) {
     if (id === state.ui.session) return;
-    const oldIdx = PROGRAM.findIndex((s) => s.id === state.ui.session);
-    const newIdx = PROGRAM.findIndex((s) => s.id === id);
+    const ord = orderedSessions();
+    const oldIdx = ord.findIndex((s) => s.id === state.ui.session);
+    const newIdx = ord.findIndex((s) => s.id === id);
     transitionTo(newIdx > oldIdx ? 1 : -1, () => { state.ui.session = id; save(); });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
@@ -813,6 +947,38 @@
       }
       toast(doneToday ? 'Séance validée ✓' : 'Séance retirée');
 
+    } else if (action === 'plan-prev' || action === 'plan-next') {
+      const now = new Date();
+      const cur = planMonth || { y: now.getFullYear(), m: now.getMonth() };
+      const d = new Date(cur.y, cur.m + (action === 'plan-next' ? 1 : -1), 1);
+      planMonth = { y: d.getFullYear(), m: d.getMonth() };
+      render();
+
+    } else if (action === 'wp-cycle') {
+      // Fait défiler la séance du jour de la semaine type : repos → séances → repos.
+      const i = Number(t.dataset.day);
+      const ids = [null, ...orderedSessions().map((s) => s.id)];
+      const cur = ids.indexOf(state.weekPlan[i]);
+      state.weekPlan[i] = ids[(cur + 1) % ids.length];
+      save(); render();
+
+    } else if (action === 'order-edit') {
+      orderEdit = true; $('#menu').classList.remove('open'); render();
+      window.scrollTo({ top: 0 });
+
+    } else if (action === 'order-up' || action === 'order-down') {
+      const ord = orderedSessions().map((s) => s.id);
+      const i = ord.indexOf(t.dataset.id);
+      const j = action === 'order-up' ? i - 1 : i + 1;
+      if (i >= 0 && j >= 0 && j < ord.length) {
+        [ord[i], ord[j]] = [ord[j], ord[i]];
+        state.sessionOrder = ord;
+        save(); render();
+      }
+
+    } else if (action === 'order-done') {
+      orderEdit = false; render();
+
     } else if (action === 'login') {
       const input = $('#login-name');
       const v = input ? input.value.trim() : '';
@@ -886,9 +1052,10 @@
     const dx = t.clientX - touchX, dy = t.clientY - touchY;
     touchX = null;
     if (Math.abs(dx) > 70 && Math.abs(dy) < 50) {
-      const idx = PROGRAM.findIndex((s) => s.id === state.ui.session);
+      const ord = orderedSessions();
+      const idx = ord.findIndex((s) => s.id === state.ui.session);
       const ni = dx < 0 ? idx + 1 : idx - 1;
-      if (ni >= 0 && ni < PROGRAM.length) selectSession(PROGRAM[ni].id);
+      if (ni >= 0 && ni < ord.length) selectSession(ord[ni].id);
     }
   }, { passive: true });
 
@@ -918,6 +1085,8 @@
           logs: p.logs || {}, mobDone: p.mobDone || {}, done: p.done || [],
           notes: p.notes || {}, pending: p.pending || {},
           profile: { name: '', ...(p.profile || {}) },
+          sessionOrder: Array.isArray(p.sessionOrder) && p.sessionOrder.length ? p.sessionOrder : s.sessionOrder,
+          weekPlan: Array.isArray(p.weekPlan) && p.weekPlan.length === 7 ? p.weekPlan : s.weekPlan,
           ui: { ...s.ui, ...(p.ui || {}) },
         };
         save(); render(); toast('Données importées ✓');

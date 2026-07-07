@@ -45,6 +45,7 @@
   </header>
 
   <div id="menu" class="menu">
+    <button class="menu-item" data-action="order-edit">⇅ Réorganiser les séances</button>
     <button class="menu-item" data-action="export">⬇︎ Exporter (JSON)</button>
     <button class="menu-item" data-action="import">⬆︎ Importer (JSON)</button>
     <button class="menu-item danger" data-action="reset">⟲ Réinitialiser</button>
@@ -54,8 +55,9 @@
 
   <nav class="bottomnav" aria-label="Navigation principale">
     <div class="nav-track">
-      <button class="nav-item active" data-action="nav" data-view="seance" id="nav-seance">Séance</button>
-      <button class="nav-item" data-action="nav" data-view="progres" id="nav-progres">Progrès</button>
+      <button class="nav-item active" data-action="nav" data-view="seance">Séance</button>
+      <button class="nav-item" data-action="nav" data-view="planning">Planning</button>
+      <button class="nav-item" data-action="nav" data-view="progres">Progrès</button>
       <span class="nav-line" id="nav-ind" aria-hidden="true"></span>
     </div>
   </nav>
